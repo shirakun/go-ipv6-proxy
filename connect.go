@@ -28,7 +28,7 @@ func (h *ProxyHandler) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	src, err := randIPv6(h.base, h.prefixLen)
+	src, err := randIPv6FromPool(h.subnets)
 	if err != nil {
 		log.Printf("connect src=%q authority=%q op=select-source err=%v", "<none>", authority, err)
 		http.Error(w, "failed to select source address", http.StatusInternalServerError)

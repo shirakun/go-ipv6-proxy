@@ -356,5 +356,80 @@ func keys(m map[string]bool) []string {
 	return ks
 }
 
-// Silence unused import (context used only by the cancelled-context path).
-var _ = context.Background
+// TestIntegrationMultiSubnetRotation verifies that source addresses are drawn
+// from both /65 halves of the configured /64 when two subnets are configured.
+func TestIntegrationMultiSubnetRotation(t *testing.T) {
+	parentCIDR := testCIDR(t)
+	_, parentNet, err := net.ParseCIDR(parentCIDR)
+	if err != nil {
+		t.Fatalf("parse parent CIDR %q: %v", parentCIDR, err)
+	}
+	p, bits := parentNet.Mask.Size()
+	if bits != 128 || p > 63 {
+		t.Skipf("need a /63 or wider IPv6 CIDR, got %s", parentCIDR)
+	}
+
+	// Split parent /p into two /(p+1) halves.
+	half1CIDR := fmt.Sprintf("%s/%d", parentNet.IP.String(), p+1)
+	// Second half: set the (p+1)th bit of the base address.
+	secondBase := make(net.IP, 16)
+	copy(secondBase, parentNet.IP.To16())
+	byteIdx := p / 8
+	bitIdx := uint(7 - (p % 8))
+	secondBase[byteIdx] |= 1 << bitIdx
+	half2CIDR := fmt.Sprintf("%s/%d", secondBase.String(), p+1)
+
+	_, half1Net, _ := net.ParseCIDR(half1CIDR)
+	_, half2Net, _ := net.ParseCIDR(half2CIDR)
+
+	// Build two-subnet proxy handler.
+	makeS := func(cidr string) subnet {
+		_, n, _ := net.ParseCIDR(cidr)
+		var base [16]byte
+		copy(base[:], n.IP.To16())
+		pl, _ := n.Mask.Size()
+		return subnet{base: base, prefixLen: uint8(pl)}
+	}
+	h := &ProxyHandler{subnets: []subnet{makeS(half1CIDR), makeS(half2CIDR)}}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy listen: %v", err)
+	}
+	srv := &http.Server{Handler: h, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close(); ln.Close() })
+
+	echoAddr := startEchoServer(t)
+	client := proxyClient(ln.Addr().String())
+	target := echoTarget(echoAddr)
+
+	const N = 30
+	sawHalf1, sawHalf2 := false, false
+	for i := 0; i < N; i++ {
+		resp, err := client.Get(target)
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		host, _, _ := net.SplitHostPort(strings.TrimSpace(string(body)))
+		ip := net.ParseIP(host)
+		if ip == nil {
+			t.Fatalf("request %d: cannot parse IP from %q", i, body)
+		}
+		if !parentNet.Contains(ip) {
+			t.Errorf("request %d: %s not in parent CIDR %s", i, ip, parentCIDR)
+		}
+		sawHalf1 = sawHalf1 || half1Net.Contains(ip)
+		sawHalf2 = sawHalf2 || half2Net.Contains(ip)
+	}
+
+	t.Logf("multi-subnet: half1=%v half2=%v over %d requests (halves: %s, %s)",
+		sawHalf1, sawHalf2, N, half1CIDR, half2CIDR)
+	if !sawHalf1 || !sawHalf2 {
+		t.Errorf("expected addresses from both /65 halves; sawHalf1=%v sawHalf2=%v", sawHalf1, sawHalf2)
+	}
+}
+

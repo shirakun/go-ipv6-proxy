@@ -25,7 +25,7 @@ func (h *ProxyHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 	}
 	target := logTarget(r.URL)
 
-	src, err := randIPv6(h.base, h.prefixLen)
+	src, err := randIPv6FromPool(h.subnets)
 	if err != nil {
 		log.Printf("forward src=%q target=%q op=select-source err=%v", "<none>", target, err)
 		http.Error(w, "failed to select source address", http.StatusInternalServerError)

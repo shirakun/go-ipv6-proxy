@@ -183,6 +183,116 @@ func FuzzCombineIPv6(f *testing.F) {
 	})
 }
 
+// --- randIPv6FromPool tests ---
+
+func makeSubnet(t *testing.T, cidr string) subnet {
+	t.Helper()
+	_, network, err := net.ParseCIDR(cidr)
+	if err != nil {
+		t.Fatalf("makeSubnet %q: %v", cidr, err)
+	}
+	var base [16]byte
+	copy(base[:], network.IP.To16())
+	p, _ := network.Mask.Size()
+	return subnet{base: base, prefixLen: uint8(p)}
+}
+
+func TestRandIPv6FromPoolEmpty(t *testing.T) {
+	ip, err := randIPv6FromPool(nil)
+	if ip != nil || err == nil {
+		t.Errorf("empty pool: want (nil, error), got (%v, %v)", ip, err)
+	}
+}
+
+func TestRandIPv6FromPoolSingle(t *testing.T) {
+	s := makeSubnet(t, "2001:db8::/64")
+	mask := net.CIDRMask(64, 128)
+	cidr := &net.IPNet{IP: net.IP(s.base[:]).Mask(mask), Mask: mask}
+	for i := 0; i < 30; i++ {
+		ip, err := randIPv6FromPool([]subnet{s})
+		if err != nil {
+			t.Fatalf("single pool draw %d: %v", i, err)
+		}
+		if !cidr.Contains(ip) {
+			t.Errorf("single pool draw %d: %s not in %s", i, ip, cidr)
+		}
+	}
+}
+
+func TestRandIPv6FromPoolMulti(t *testing.T) {
+	s1 := makeSubnet(t, "2001:db8:1::/64")
+	s2 := makeSubnet(t, "2001:db8:2::/64")
+	mask := net.CIDRMask(64, 128)
+	cidr1 := &net.IPNet{IP: net.IP(s1.base[:]).Mask(mask), Mask: mask}
+	cidr2 := &net.IPNet{IP: net.IP(s2.base[:]).Mask(mask), Mask: mask}
+
+	sawFirst, sawSecond := false, false
+	for i := 0; i < 60; i++ {
+		ip, err := randIPv6FromPool([]subnet{s1, s2})
+		if err != nil {
+			t.Fatalf("multi pool draw %d: %v", i, err)
+		}
+		if !cidr1.Contains(ip) && !cidr2.Contains(ip) {
+			t.Errorf("draw %d: %s not in either subnet", i, ip)
+		}
+		sawFirst = sawFirst || cidr1.Contains(ip)
+		sawSecond = sawSecond || cidr2.Contains(ip)
+	}
+	if !sawFirst || !sawSecond {
+		t.Errorf("60 draws: sawFirst=%v sawSecond=%v; expected both", sawFirst, sawSecond)
+	}
+}
+
+func TestRandIPv6FromPool128(t *testing.T) {
+	s1 := makeSubnet(t, "2001:db8::1/128")
+	s2 := makeSubnet(t, "2001:db8::2/128")
+	pool := []subnet{s1, s2}
+	for i := 0; i < 40; i++ {
+		ip, err := randIPv6FromPool(pool)
+		if err != nil {
+			t.Fatalf("/128 draw %d: %v", i, err)
+		}
+		got := ip.String()
+		if got != "2001:db8::1" && got != "2001:db8::2" {
+			t.Errorf("/128 draw %d: got %s, want 2001:db8::1 or 2001:db8::2", i, got)
+		}
+	}
+}
+
+func FuzzRandIPv6FromPool(f *testing.F) {
+	// Seed corpus: 1-4 subnets with varying prefix lengths.
+	type seed struct{ base, prefix []byte }
+	seeds := []seed{
+		{[]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, []byte{64}},
+		{[]byte{0x20, 0x01, 0x0d, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, []byte{64}},
+	}
+	for _, s := range seeds {
+		f.Add(s.base, s.base, s.prefix[0])
+	}
+
+	f.Fuzz(func(t *testing.T, raw1, raw2 []byte, rawP uint8) {
+		p := rawP % 129
+		var b1, b2 [16]byte
+		copy(b1[:], raw1)
+		copy(b2[:], raw2)
+		pool := []subnet{
+			{base: b1, prefixLen: p},
+			{base: b2, prefixLen: p},
+		}
+
+		ip, err := randIPv6FromPool(pool)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		mask := net.CIDRMask(int(p), 128)
+		inFirst := (&net.IPNet{IP: net.IP(b1[:]).Mask(mask), Mask: mask}).Contains(ip)
+		inSecond := (&net.IPNet{IP: net.IP(b2[:]).Mask(mask), Mask: mask}).Contains(ip)
+		if !inFirst && !inSecond {
+			t.Errorf("prefix=%d: result %s not in either subnet", p, ip)
+		}
+	})
+}
+
 func decodeIPv6Hex(t *testing.T, value string) [16]byte {
 	t.Helper()
 

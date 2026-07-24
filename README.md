@@ -1,6 +1,6 @@
 # go-ipv6-proxy
 
-HTTP/HTTPS proxy that assigns a random IPv6 address from a configured subnet as the outbound source for every request.
+HTTP/HTTPS proxy that assigns a random IPv6 address from a configured subnet pool as the outbound source for every request.
 
 Go port of [http-proxy-ipv6-pool](https://github.com/zu1k/http-proxy-ipv6-pool).
 
@@ -32,21 +32,29 @@ Requires Go 1.21+. Zero external dependencies.
 ## Usage
 
 ```sh
+# Single subnet
 ./go-ipv6-proxy -b 0.0.0.0:51080 -i 2001:19f0:6001:48e4::/64
+
+# Multiple subnets — source address drawn uniformly at random from all pools
+./go-ipv6-proxy -b 0.0.0.0:51080 -i 2001:19f0:6001:48e4::/64 -i 2a14:1ec7:10f2:c4c6::/64
 ```
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-b` | `0.0.0.0:51080` | Proxy listen address |
-| `-i` | `2001:19f0:6001:48e4::/64` | IPv6 source subnet (CIDR) |
+| `-i` | *(required)* | IPv6 source subnet (CIDR). Repeatable — each `-i` adds a subnet to the pool. At least one is required. |
+
+Each request selects one subnet uniformly at random, then generates a random IPv6 address within it.
 
 ## Linux deployment prerequisites
 
-These are identical to the Rust version and must be configured before running the proxy.
+These are identical to the Rust version and must be configured before running the proxy. When using multiple subnets, repeat the `ip route` and ndppd `rule` entries for each CIDR.
 
-**1. Route the entire prefix to your interface:**
+**1. Route each prefix to your interface:**
 ```sh
 ip route add local 2001:19f0:6001:48e4::/64 dev enp1s0
+# repeat for each -i subnet:
+# ip route add local 2a14:1ec7:10f2:c4c6::/64 dev enp1s0
 ```
 
 **2. Allow binding non-local addresses:**
@@ -71,6 +79,10 @@ proxy enp1s0 {
     rule 2001:19f0:6001:48e4::/64 {
         static
     }
+    # add a rule block for each additional -i subnet:
+    # rule 2a14:1ec7:10f2:c4c6::/64 {
+    #     static
+    # }
 }
 ```
 

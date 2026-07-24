@@ -8,8 +8,7 @@ import (
 )
 
 type ProxyHandler struct {
-	base      [16]byte
-	prefixLen uint8
+	subnets []subnet
 }
 
 func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -20,8 +19,6 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.handleForward(w, r)
 }
 
-// Dial budget is kept shorter than http.Server.WriteTimeout so a dial
-// timeout still leaves time to write a 502/504 response to the client.
 const dialTimeout = 10 * time.Second
 
 func newSourceDialer(ip net.IP) *net.Dialer {

@@ -16,7 +16,7 @@ import (
 func testHandler() *ProxyHandler {
 	var base [16]byte
 	copy(base[:], net.ParseIP("2001::").To16())
-	return &ProxyHandler{base: base, prefixLen: 64}
+	return &ProxyHandler{subnets: []subnet{{base: base, prefixLen: 64}}}
 }
 
 // --- 6.1: malformed CONNECT authority → 400 ---
@@ -368,7 +368,7 @@ func TestHandleConnectBufferedBytesDelivered(t *testing.T) {
 
 	var base [16]byte
 	copy(base[:], net.ParseIP("::1").To16())
-	h := &ProxyHandler{base: base, prefixLen: 128}
+	h := &ProxyHandler{subnets: []subnet{{base: base, prefixLen: 128}}}
 
 	proxySrv := httptest.NewServer(h)
 	defer proxySrv.Close()
