@@ -1,0 +1,360 @@
+//go:build integration
+
+// Integration tests for per-request IPv6 source rotation.
+// Requires Linux with net.ipv6.ip_nonlocal_bind=1 and a routed IPv6 /64.
+// Run with:
+//
+//	IPV6_CIDR=2a14:1ec7:10f2:c4c6::/64 go test -v -tags integration -run TestIntegration ./...
+
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"math/rand"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// testCIDR is read from IPV6_CIDR env; defaults to the Vultr /64 on the CI host.
+func testCIDR(t *testing.T) string {
+	t.Helper()
+	if v := os.Getenv("IPV6_CIDR"); v != "" {
+		return v
+	}
+	return "2a14:1ec7:10f2:c4c6::/64"
+}
+
+// startProxyServer starts a ProxyHandler bound to the given CIDR on a random
+// loopback port. Returns the proxy listen address.
+func startProxyServer(t *testing.T, cidr string) string {
+	t.Helper()
+
+	_, network, err := net.ParseCIDR(cidr)
+	if err != nil {
+		t.Fatalf("parse CIDR %q: %v", cidr, err)
+	}
+	prefixLen, _ := network.Mask.Size()
+	var base [16]byte
+	copy(base[:], network.IP.To16())
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy listen: %v", err)
+	}
+
+	h := &ProxyHandler{base: base, prefixLen: uint8(prefixLen)}
+	srv := &http.Server{
+		Handler:      h,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 60 * time.Second,
+	}
+	go srv.Serve(ln) //nolint:errcheck
+	t.Cleanup(func() {
+		srv.Close()
+		ln.Close()
+	})
+	return ln.Addr().String()
+}
+
+// startEchoServer starts a TCP6 server that responds to every HTTP GET with
+// the client's remote address as the plain-text body. Returns the listen addr.
+func startEchoServer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp6", "[::]:0")
+	if err != nil {
+		t.Fatalf("echo server listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serveEcho(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func serveEcho(c net.Conn) {
+	defer c.Close()
+	r, err := http.ReadRequest(bufio.NewReader(c))
+	if err != nil {
+		return
+	}
+	if r.Body != nil {
+		r.Body.Close()
+	}
+	// Report the raw remote address (host:port).
+	src := c.RemoteAddr().String()
+	body := src
+	resp := fmt.Sprintf(
+		"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		len(body), body,
+	)
+	c.Write([]byte(resp)) //nolint:errcheck
+}
+
+// proxyClient returns an *http.Client that routes through the proxy.
+func proxyClient(proxyAddr string) *http.Client {
+	proxyURL, _ := url.Parse("http://" + proxyAddr)
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(proxyURL),
+			// Force per-request dialing — no connection reuse in the test client.
+			DisableKeepAlives: true,
+		},
+		Timeout: 15 * time.Second,
+	}
+}
+
+// echoTarget converts [::]:PORT → http://[::1]:PORT/ for GET requests.
+func echoTarget(rawAddr string) string {
+	_, port, _ := net.SplitHostPort(rawAddr)
+	return fmt.Sprintf("http://[::1]:%s/", port)
+}
+
+// --- Task 7.1: HTTP forward source rotation ---
+
+func TestIntegrationForwardSourceRotation(t *testing.T) {
+	cidr := testCIDR(t)
+	_, network, _ := net.ParseCIDR(cidr)
+
+	proxyAddr := startProxyServer(t, cidr)
+	echoAddr := startEchoServer(t)
+	client := proxyClient(proxyAddr)
+	target := echoTarget(echoAddr)
+
+	const N = 12
+	seen := map[string]bool{}
+	for i := 0; i < N; i++ {
+		resp, err := client.Get(target)
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		host, _, _ := net.SplitHostPort(strings.TrimSpace(string(body)))
+		ip := net.ParseIP(host)
+		if ip == nil {
+			t.Fatalf("request %d: cannot parse source IP from %q", i, body)
+		}
+		if !network.Contains(ip) {
+			t.Errorf("request %d: source %s not in CIDR %s", i, ip, cidr)
+		}
+		seen[ip.String()] = true
+	}
+
+	t.Logf("HTTP forward: %d distinct source IPs in %d requests: %s",
+		len(seen), N, strings.Join(keys(seen), ", "))
+
+	if len(seen) < 2 {
+		t.Errorf("expected source rotation across %d requests, but only saw %d distinct IPs", N, len(seen))
+	}
+}
+
+// --- Task 7.2: CONNECT tunnel source rotation ---
+
+func TestIntegrationCONNECTSourceRotation(t *testing.T) {
+	cidr := testCIDR(t)
+	_, network, _ := net.ParseCIDR(cidr)
+
+	proxyAddr := startProxyServer(t, cidr)
+	echoAddr := startEchoServer(t)
+
+	// Extract host:port for the CONNECT target (the echo server).
+	_, port, _ := net.SplitHostPort(echoAddr)
+	connectTarget := "[::1]:" + port
+
+	const N = 12
+	seen := map[string]bool{}
+	for i := 0; i < N; i++ {
+		// Establish a CONNECT tunnel manually.
+		proxyConn, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+		if err != nil {
+			t.Fatalf("connect %d: dial proxy: %v", i, err)
+		}
+
+		fmt.Fprintf(proxyConn,
+			"CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n",
+			connectTarget, connectTarget)
+
+		resp, err := http.ReadResponse(bufio.NewReader(proxyConn), nil)
+		if err != nil {
+			proxyConn.Close()
+			t.Fatalf("connect %d: read 200: %v", i, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			proxyConn.Close()
+			t.Fatalf("connect %d: status %d", i, resp.StatusCode)
+		}
+
+		// Send an HTTP GET through the tunnel; echo server returns source addr.
+		fmt.Fprintf(proxyConn,
+			"GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+			connectTarget)
+
+		tunnelResp, err := http.ReadResponse(bufio.NewReader(proxyConn), nil)
+		if err != nil {
+			proxyConn.Close()
+			t.Fatalf("connect %d: read tunnel resp: %v", i, err)
+		}
+		body, _ := io.ReadAll(tunnelResp.Body)
+		tunnelResp.Body.Close()
+		proxyConn.Close()
+
+		host, _, _ := net.SplitHostPort(strings.TrimSpace(string(body)))
+		ip := net.ParseIP(host)
+		if ip == nil {
+			t.Fatalf("connect %d: cannot parse source IP from %q", i, body)
+		}
+		if !network.Contains(ip) {
+			t.Errorf("connect %d: source %s not in CIDR %s", i, ip, cidr)
+		}
+		seen[ip.String()] = true
+	}
+
+	t.Logf("CONNECT tunnel: %d distinct source IPs in %d tunnels: %s",
+		len(seen), N, strings.Join(keys(seen), ", "))
+
+	if len(seen) < 2 {
+		t.Errorf("expected source rotation across %d CONNECT tunnels, but only saw %d distinct IPs", N, len(seen))
+	}
+}
+
+// --- Task 7.3: Load test — goroutine / FD stability ---
+
+func TestIntegrationLoadNoLeaks(t *testing.T) {
+	cidr := testCIDR(t)
+	proxyAddr := startProxyServer(t, cidr)
+	echoAddr := startEchoServer(t)
+	client := proxyClient(proxyAddr)
+	target := echoTarget(echoAddr)
+
+	// Warm-up: a few requests to let internal structures settle.
+	for i := 0; i < 5; i++ {
+		resp, err := client.Get(target)
+		if err != nil {
+			t.Fatalf("warm-up %d: %v", i, err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+
+	// Force a GC cycle so baseline goroutine count is stable.
+	runtime.GC()
+	time.Sleep(50 * time.Millisecond)
+	goroutinesBefore := runtime.NumGoroutine()
+
+	// Run 1000 sequential requests.
+	const N = 1000
+	for i := 0; i < N; i++ {
+		resp, err := client.Get(target)
+		if err != nil {
+			t.Fatalf("load request %d: %v", i, err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+
+	// Allow in-flight goroutines to drain.
+	time.Sleep(200 * time.Millisecond)
+	runtime.GC()
+	time.Sleep(100 * time.Millisecond)
+	goroutinesAfter := runtime.NumGoroutine()
+
+	t.Logf("goroutines: before=%d after=%d (delta=%+d) over %d requests",
+		goroutinesBefore, goroutinesAfter, goroutinesAfter-goroutinesBefore, N)
+
+	// Allow a small delta for background GC / timer goroutines.
+	if goroutinesAfter > goroutinesBefore+5 {
+		t.Errorf("goroutine leak: started with %d, ended with %d after %d requests",
+			goroutinesBefore, goroutinesAfter, N)
+	}
+}
+
+// --- Task 7.3 addendum: concurrent load ---
+
+func TestIntegrationConcurrentNoLeaks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping concurrent load in short mode")
+	}
+	cidr := testCIDR(t)
+	proxyAddr := startProxyServer(t, cidr)
+	echoAddr := startEchoServer(t)
+	target := echoTarget(echoAddr)
+
+	const workers = 10
+	const reqPerWorker = 50
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*reqPerWorker)
+
+	runtime.GC()
+	time.Sleep(50 * time.Millisecond)
+	gBefore := runtime.NumGoroutine()
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := proxyClient(proxyAddr)
+			for i := 0; i < reqPerWorker; i++ {
+				// Random small sleep to spread load.
+				time.Sleep(time.Duration(rand.Intn(5)) * time.Millisecond)
+				resp, err := c.Get(target)
+				if err != nil {
+					errs <- err
+					return
+				}
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Errorf("concurrent request error: %v", err)
+	}
+
+	time.Sleep(300 * time.Millisecond)
+	runtime.GC()
+	time.Sleep(100 * time.Millisecond)
+	gAfter := runtime.NumGoroutine()
+
+	t.Logf("concurrent goroutines: before=%d after=%d delta=%+d (%d workers × %d reqs)",
+		gBefore, gAfter, gAfter-gBefore, workers, reqPerWorker)
+
+	if gAfter > gBefore+10 {
+		t.Errorf("goroutine leak under concurrent load: %d → %d", gBefore, gAfter)
+	}
+}
+
+// --- helper ---
+
+func keys(m map[string]bool) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	return ks
+}
+
+// Silence unused import (context used only by the cancelled-context path).
+var _ = context.Background

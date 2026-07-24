@@ -1,0 +1,4 @@
+go-ipv6-proxy
+go-ipv6-proxy.exe
+*.out
+*.test
