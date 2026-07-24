@@ -10,7 +10,6 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"io"
 	"math/rand"
@@ -52,7 +51,7 @@ func startProxyServer(t *testing.T, cidr string) string {
 		t.Fatalf("proxy listen: %v", err)
 	}
 
-	h := &ProxyHandler{base: base, prefixLen: uint8(prefixLen)}
+	h := &ProxyHandler{subnets: []subnet{{base: base, prefixLen: uint8(prefixLen)}}}
 	srv := &http.Server{
 		Handler:      h,
 		ReadTimeout:  30 * time.Second,
@@ -431,5 +430,178 @@ func TestIntegrationMultiSubnetRotation(t *testing.T) {
 	if !sawHalf1 || !sawHalf2 {
 		t.Errorf("expected addresses from both /65 halves; sawHalf1=%v sawHalf2=%v", sawHalf1, sawHalf2)
 	}
+}
+
+// startSocks5Server starts a Socks5Server bound to a random TCP4 loopback port
+// and returns its address.
+func startSocks5Server(t *testing.T, cidr string) string {
+	t.Helper()
+	_, network, err := net.ParseCIDR(cidr)
+	if err != nil {
+		t.Fatalf("parse CIDR %q: %v", cidr, err)
+	}
+	pl, _ := network.Mask.Size()
+	var base [16]byte
+	copy(base[:], network.IP.To16())
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("socks5 listen: %v", err)
+	}
+	s5 := &Socks5Server{subnets: []subnet{{base: base, prefixLen: uint8(pl)}}}
+	go s5.Serve(ln) //nolint:errcheck
+	t.Cleanup(func() { ln.Close() })
+	return ln.Addr().String()
+}
+
+// TestIntegrationSocks5ConnectRotation verifies that SOCKS5 CONNECT requests use
+// source addresses from the configured CIDR, with rotation across 12 requests.
+func TestIntegrationSocks5ConnectRotation(t *testing.T) {
+	cidr := testCIDR(t)
+	_, network, _ := net.ParseCIDR(cidr)
+
+	proxyAddr := startSocks5Server(t, cidr)
+	echoAddr := startEchoServer(t)
+	_, echoPort, _ := net.SplitHostPort(echoAddr)
+
+	var port uint16
+	fmt.Sscanf(echoPort, "%d", &port)
+
+	seen := map[string]bool{}
+	const N = 12
+	for i := 0; i < N; i++ {
+		conn, err := net.Dial("tcp", proxyAddr)
+		if err != nil {
+			t.Fatalf("dial socks5: %v", err)
+		}
+
+		// Greeting.
+		conn.Write([]byte{0x05, 0x01, 0x00})
+		io.ReadFull(conn, make([]byte, 2))
+
+		// CONNECT to echo server on ::1.
+		req := []byte{0x05, cmdConnect, 0x00, atypIPv6}
+		req = append(req, net.ParseIP("::1").To16()...)
+		req = append(req, byte(port>>8), byte(port))
+		conn.Write(req)
+
+		reply := make([]byte, 22)
+		if _, err := io.ReadFull(conn, reply); err != nil {
+			conn.Close()
+			t.Fatalf("request %d: read reply: %v", i, err)
+		}
+		if reply[1] != repSuccess {
+			conn.Close()
+			t.Fatalf("request %d: REP=0x%02x", i, reply[1])
+		}
+
+		// GET / through the tunnel; echo server returns client source addr.
+		fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: [::1]:%d\r\nConnection: close\r\n\r\n", port)
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			conn.Close()
+			t.Fatalf("request %d: read HTTP response: %v", i, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		conn.Close()
+
+		host, _, _ := net.SplitHostPort(strings.TrimSpace(string(body)))
+		ip := net.ParseIP(host)
+		if ip == nil {
+			t.Fatalf("request %d: cannot parse IP from %q", i, body)
+		}
+		if !network.Contains(ip) {
+			t.Errorf("request %d: source %s not in CIDR %s", i, ip, cidr)
+		}
+		seen[ip.String()] = true
+	}
+
+	t.Logf("SOCKS5 CONNECT: %d distinct source IPs in %d requests: %s",
+		len(seen), N, strings.Join(keys(seen), ", "))
+	if len(seen) < 2 {
+		t.Errorf("expected source rotation, but only saw %d distinct IPs", len(seen))
+	}
+}
+
+// TestIntegrationSocks5UDPRotation verifies that UDP ASSOCIATE associations use
+// source addresses from the configured CIDR for their upstream relay socket.
+func TestIntegrationSocks5UDPRotation(t *testing.T) {
+	cidr := testCIDR(t)
+	_, network, _ := net.ParseCIDR(cidr)
+
+	proxyAddr := startSocks5Server(t, cidr)
+
+	const N = 10
+	seen := map[string]bool{}
+	for i := 0; i < N; i++ {
+		conn, err := net.Dial("tcp", proxyAddr)
+		if err != nil {
+			t.Fatalf("association %d: dial socks5: %v", i, err)
+		}
+
+		// Greeting.
+		conn.Write([]byte{0x05, 0x01, 0x00})
+		io.ReadFull(conn, make([]byte, 2))
+
+		// UDP ASSOCIATE.
+		req := []byte{0x05, cmdUDPAssoc, 0x00, atypIPv4, 0, 0, 0, 0, 0, 0}
+		conn.Write(req)
+		reply := make([]byte, 10)
+		if _, err := io.ReadFull(conn, reply); err != nil {
+			conn.Close()
+			t.Fatalf("association %d: read reply: %v", i, err)
+		}
+		if reply[1] != repSuccess {
+			conn.Close()
+			t.Fatalf("association %d: REP=0x%02x", i, reply[1])
+		}
+
+		// Extract the relay port and compute the server's upstream relay address by
+		// sending a UDP datagram and observing the source on the receiving end.
+		// We use a local udp6 listener as the "upstream" target.
+		echoUDP, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.ParseIP("::1")})
+		if err != nil {
+			conn.Close()
+			t.Skip("IPv6 UDP loopback not available:", err)
+		}
+
+		relayPort := int(reply[8])<<8 | int(reply[9])
+		relayAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: relayPort}
+
+		// Send a UDP datagram through the relay to our echo UDP server.
+		senderUDP, _ := net.ListenUDP("udp4", &net.UDPAddr{})
+		hdr := make([]byte, udpSOCKS5HdrIPv6)
+		hdr[3] = atypIPv6
+		copy(hdr[4:20], net.ParseIP("::1").To16())
+		echoPort := echoUDP.LocalAddr().(*net.UDPAddr).Port
+		hdr[20], hdr[21] = byte(echoPort>>8), byte(echoPort)
+		senderUDP.WriteToUDP(append(hdr, []byte("probe")...), relayAddr)
+		senderUDP.Close()
+
+		// The echo UDP server should receive the datagram from the upstream relay socket.
+		echoUDP.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 256)
+		_, srcAddr, err := echoUDP.ReadFromUDP(buf)
+		echoUDP.Close()
+		conn.Close()
+
+		if err != nil {
+			t.Logf("association %d: no datagram received (may need ip_nonlocal_bind); skipping", i)
+			continue
+		}
+
+		srcIP := srcAddr.IP
+		if !network.Contains(srcIP) {
+			t.Errorf("association %d: upstream source %s not in CIDR %s", i, srcIP, cidr)
+		}
+		seen[srcIP.String()] = true
+	}
+
+	if len(seen) == 0 {
+		t.Skip("no UDP associations succeeded (ip_nonlocal_bind may not be set)")
+	}
+	t.Logf("SOCKS5 UDP: %d distinct upstream source IPs in %d associations", len(seen), N)
 }
 

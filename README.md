@@ -32,19 +32,47 @@ Requires Go 1.21+. Zero external dependencies.
 ## Usage
 
 ```sh
-# Single subnet
+# HTTP proxy only
 ./go-ipv6-proxy -b 0.0.0.0:51080 -i 2001:19f0:6001:48e4::/64
 
+# HTTP + SOCKS5 proxy
+./go-ipv6-proxy -b 0.0.0.0:51080 -s 0.0.0.0:1080 -i 2001:19f0:6001:48e4::/64
+
 # Multiple subnets — source address drawn uniformly at random from all pools
-./go-ipv6-proxy -b 0.0.0.0:51080 -i 2001:19f0:6001:48e4::/64 -i 2a14:1ec7:10f2:c4c6::/64
+./go-ipv6-proxy -b 0.0.0.0:51080 -s 0.0.0.0:1080 -i 2001:19f0:6001:48e4::/64 -i 2a14:1ec7:10f2:c4c6::/64
 ```
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-b` | `0.0.0.0:51080` | Proxy listen address |
+| `-b` | `0.0.0.0:51080` | HTTP proxy listen address |
+| `-s` | *(disabled)* | SOCKS5 listen address (optional; SOCKS5 disabled if not specified) |
 | `-i` | *(required)* | IPv6 source subnet (CIDR). Repeatable — each `-i` adds a subnet to the pool. At least one is required. |
 
-Each request selects one subnet uniformly at random, then generates a random IPv6 address within it.
+Each request (HTTP or SOCKS5) selects one subnet uniformly at random, then generates a random IPv6 address within it.
+
+### SOCKS5 usage
+
+```sh
+# Verify IPv6 rotation via SOCKS5
+curl --socks5-hostname 127.0.0.1:1080 ipv6.ip.sb
+
+# UDP ASSOCIATE (requires curl ≥8.5 or a SOCKS5-capable UDP client)
+```
+
+**SOCKS5 behaviour:**
+- Authentication: none (method 0x00 only)
+- CONNECT: TCP tunnel via tcp6, same source rotation as HTTP CONNECT
+- UDP ASSOCIATE: one random IPv6 source per association; client-facing relay binds IPv4 (`0.0.0.0`); upstream relay binds the selected IPv6
+- BIND: not supported (REP 0x07)
+- IPv4 CONNECT targets: rejected (REP 0x08) — tcp6-only policy applies
+
+**UDP ASSOCIATE caveats:**
+- Requires the same Linux prerequisites as HTTP (see below)
+- Client-facing UDP relay is IPv4; SOCKS5 server must be on an IPv4-reachable address
+- `BND.ADDR` in the reply is the TCP control connection's local IPv4 — behind NAT this may not be directly reachable
+- 2 file descriptors per active UDP association; associations close after 60 s of inactivity
+- UDP fragmentation (FRAG ≠ 0) is not supported — datagrams are silently dropped
+- IPv4 upstream UDP targets (ATYP 0x01) are silently dropped
 
 ## Linux deployment prerequisites
 

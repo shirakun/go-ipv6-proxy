@@ -53,6 +53,7 @@ func (f *subnetsFlag) Set(raw string) error {
 
 func main() {
 	bindAddr := flag.String("b", defaultBindAddr, "proxy bind address")
+	socksAddr := flag.String("s", "", "SOCKS5 bind address (optional; SOCKS5 disabled if empty)")
 	var subnets subnetsFlag
 	flag.Var(&subnets, "i", "IPv6 source CIDR (repeatable; required)")
 	flag.Parse()
@@ -61,14 +62,38 @@ func main() {
 		log.Fatal("at least one IPv6 source CIDR is required; specify -i <cidr>")
 	}
 
-	server := &http.Server{
+	pool := []subnet(subnets)
+
+	// WriteTimeout must exceed dial + response-header budgets so a timed-out
+	// upstream still leaves room to emit 504. CONNECT tunnels clear deadlines
+	// after Hijack (see handleConnect).
+	httpServer := &http.Server{
 		Addr:         *bindAddr,
-		Handler:      &ProxyHandler{subnets: []subnet(subnets)},
+		Handler:      &ProxyHandler{subnets: pool},
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 60 * time.Second,
 		IdleTimeout:  120 * time.Second,
 	}
 
 	log.Printf("listening on %s, IPv6 source pools [%s]", *bindAddr, subnets.String())
-	log.Fatal(server.ListenAndServe())
+
+	// errChan collects fatal errors from both listeners; the first error ends the process.
+	errChan := make(chan error, 2)
+
+	go func() { errChan <- httpServer.ListenAndServe() }()
+
+	if *socksAddr != "" {
+		ln, err := net.Listen("tcp4", *socksAddr)
+		if err != nil {
+			log.Fatalf("socks5 listen %s: %v", *socksAddr, err)
+		}
+		log.Printf("socks5 listening on %s", *socksAddr)
+		s5 := &Socks5Server{subnets: pool}
+		go func() {
+			errChan <- s5.Serve(ln)
+			ln.Close()
+		}()
+	}
+
+	log.Fatal(<-errChan)
 }
