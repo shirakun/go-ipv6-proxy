@@ -55,6 +55,11 @@ func (s *Socks5Server) Serve(ln net.Listener) error {
 func (s *Socks5Server) handleConn(conn net.Conn) {
 	defer conn.Close()
 
+	// Per-connection context: cancelled when handleConn returns, which allows
+	// in-progress dials to be unblocked if the client closes early.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	// 30 s handshake deadline; cleared on success before tunnel or UDP relay.
 	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		return
@@ -71,7 +76,7 @@ func (s *Socks5Server) handleConn(conn net.Conn) {
 
 	switch cmd {
 	case cmdConnect:
-		s.handleConnect(conn, atyp, addr, port)
+		s.handleConnect(ctx, conn, atyp, addr, port)
 	case cmdUDPAssoc:
 		s.handleUDPAssoc(conn, port)
 	default:
@@ -112,6 +117,10 @@ func socks5ReadRequest(conn net.Conn) (cmd, atyp byte, addr string, port uint16,
 	}
 	if hdr[0] != socks5Version {
 		err = errors.New("socks5: bad version in request")
+		return
+	}
+	if hdr[2] != 0x00 {
+		err = errors.New("socks5: nonzero RSV in request")
 		return
 	}
 	cmd, atyp = hdr[1], hdr[3]
@@ -227,7 +236,7 @@ func dialErr2rep(err error) byte {
 }
 
 // handleConnect implements SOCKS5 CONNECT.
-func (s *Socks5Server) handleConnect(conn net.Conn, atyp byte, addr string, port uint16) {
+func (s *Socks5Server) handleConnect(ctx context.Context, conn net.Conn, atyp byte, addr string, port uint16) {
 	authority := net.JoinHostPort(addr, fmt.Sprintf("%d", port))
 
 	// Reject IPv4 targets (tcp6-only policy).
@@ -243,11 +252,11 @@ func (s *Socks5Server) handleConnect(conn net.Conn, atyp byte, addr string, port
 		return
 	}
 
-	// Resolve domain to first AAAA.
+	// Resolve domain to first AAAA using the per-connection context.
 	if atyp == atypDomain {
-		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+		resolveCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 		defer cancel()
-		ip, resolveErr := resolveIPv6(ctx, addr)
+		ip, resolveErr := resolveIPv6(resolveCtx, addr)
 		if resolveErr != nil {
 			log.Printf("socks5 connect op=resolve addr=%q err=%v", addr, resolveErr)
 			socks5WriteReply(conn, repHostUnreachable, net.IPv6loopback, 0) //nolint:errcheck
@@ -256,7 +265,8 @@ func (s *Socks5Server) handleConnect(conn net.Conn, atyp byte, addr string, port
 		authority = net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port))
 	}
 
-	upstream, err := newSourceDialer(src).DialContext(context.Background(), "tcp6", authority)
+	// Use per-connection context so a departing client unblocks the dial.
+	upstream, err := newSourceDialer(src).DialContext(ctx, "tcp6", authority)
 	if err != nil {
 		log.Printf("socks5 connect src=%q authority=%q op=dial err=%v", src, authority, err)
 		socks5WriteReply(conn, dialErr2rep(err), net.IPv6loopback, 0) //nolint:errcheck

@@ -141,7 +141,15 @@ func (a *udpAssociation) relayClientToUpstream() {
 			return
 		}
 		if !src.IP.Equal(a.clientIP) {
-			continue // drop: not from control peer
+			continue // drop: not from control peer IP
+		}
+
+		// Once the client endpoint is locked, also enforce the source port.
+		a.clientAddrMu.RLock()
+		locked := a.clientAddr
+		a.clientAddrMu.RUnlock()
+		if locked != nil && src.Port != locked.Port {
+			continue // drop: wrong source port
 		}
 		if n < 4 {
 			continue // too short for header
@@ -199,7 +207,12 @@ func (a *udpAssociation) relayClientToUpstream() {
 		}
 		a.clientAddrMu.Unlock()
 
-		a.upstreamRelay.WriteToUDP(payload, &net.UDPAddr{IP: dstIP, Port: int(dstPort)}) //nolint:errcheck
+		if _, err := a.upstreamRelay.WriteToUDP(payload, &net.UDPAddr{IP: dstIP, Port: int(dstPort)}); err != nil {
+			if a.ctx.Err() != nil {
+				return // association already closing
+			}
+			continue // transient send error; do not reset the idle timer
+		}
 		a.resetActivity()
 	}
 }
